@@ -1,6 +1,6 @@
 # Real test: opens 4 windows and sends real Alt+Tabs, clicks and drags. Do not touch the keyboard or mouse meanwhile.
 # Build first: dotnet build -c Release. Quit the application if it is running.
-# -Only mouse,drag: only these sections (keyboard, groups, game, mouse, drag, close, screen, admin); all by default.
+# -Only mouse,drag: only these sections (keyboard, typing, groups, rules, actions, shortcut, game, mouse, drag, close, screen, admin); all by default.
 # -Capture <file.png>: saves a picture of the list during a drag.
 # -Exe <path>: tests another build, such as the installed one.
 # -Minimized: minimizes window 2 at the start of the keyboard section.
@@ -48,10 +48,15 @@ function Assert-Active($expected, $step) {
     if (-not $ok) { $script:failed = $true }
 }
 
-function Set-Group($form, $key) { # Ctrl+Alt+G then the menu letter
+function Send-Key($vk) { Send-Down $vk; Send-Up $vk; Wait-Ui 150 }
+$hotkeyVk = 0x47 # G
+function Open-GroupMenu($form) {
     Set-Active $form
-    Send-Down 0x11; Send-Down 0x12; Send-Down 0x47; Send-Up 0x47; Send-Up 0x12; Send-Up 0x11; Wait-Ui 500
-    Send-Down ([byte][char]$key); Send-Up ([byte][char]$key); Wait-Ui 400
+    Send-Down 0x11; Send-Down 0x12; Send-Down $hotkeyVk; Send-Up $hotkeyVk; Send-Up 0x12; Send-Up 0x11; Wait-Ui 500
+}
+function Set-Group($form, $key) { # Ctrl+Alt+G then the menu letter
+    Open-GroupMenu $form
+    Send-Key ([byte][char]$key); Wait-Ui 250
     if ([T.U]::GetForegroundWindow() -ne $form.Handle) { throw "The menu did not give the focus back to window $($form.Text)" }
 }
 function Get-ListImage { # picture of the open list, and its position
@@ -109,16 +114,18 @@ function Click-Tray($message = 0x202) { # left click on the tray icon (0x205: ri
     }
     Wait-Ui 500
 }
-function Click-Menu($name) { # right click on the tray icon, then on an item
+function Click-Item($name) { # clicks an item of the menu currently open
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
     $ae = [Windows.Automation.AutomationElement]
-    Click-Tray 0x205
     $mine = [Windows.Automation.PropertyCondition]::new($ae::ProcessIdProperty, $proc.Id)
     $named = [Windows.Automation.PropertyCondition]::new($ae::NameProperty, $name)
     $item = $ae::RootElement.FindAll('Children', $mine) | ForEach-Object { $_.FindFirst('Descendants', $named) } | Where-Object { $_ } | Select-Object -First 1
     if (-not $item) { throw "Menu item '$name' not found" }
-    $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); Wait-Ui 600
+    # In the background: the call only returns once a dialog opened by the item is closed.
+    [void][powershell]::Create().AddScript({ param($i) $i.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() }).AddArgument($item).BeginInvoke()
+    Wait-Ui 800
 }
+function Click-Menu($name) { Click-Tray 0x205; Click-Item $name }
 function Assert-List($expected, $step) {
     $shown = [T.U]::IsWindowVisible([T.U]::FindWindow([NullString]::Value, 'GreaterAltTab'))
     "{0} {1,-12} list visible: expected {2}, got {3}" -f ($shown -eq $expected ? 'OK   ' : 'FAIL '), $step, $expected, $shown
@@ -148,6 +155,45 @@ $sections = [ordered]@{
         try { foreach ($i in 0, 2) { [void][T.U]::SetForegroundWindow($forms[$i].Handle); Wait-Ui 100 } } finally { [void][T.U]::NtResumeProcess($proc.Handle) }
         Wait-Ui 300
         Assert-Steps @(, @(1, '1')) 'lagging'
+    }
+    typing = {
+        Open-List; Send-Key 0x33; Send-Up 0xA4; Wait-Ui 300; Assert-Active '3' 'digit 3'; Assert-List $false 'digit 3' # 3 1 2 4
+        $forms[1].Text = 'Zebra Qwx'; $forms[3].Text = "$([char]0xC9)clair Qwx"
+        Open-List; foreach ($k in 'QWX'.ToCharArray()) { Send-Key ([byte]$k) }; Send-Up 0xA4; Wait-Ui 400; Assert-Active '2' 'search qwx' # 2 3 1 4
+        Open-List; foreach ($k in 'ECLAIR'.ToCharArray()) { Send-Key ([byte]$k) }; Send-Up 0xA4; Wait-Ui 400; Assert-Active '4' 'search without accent' # 4 2 3 1
+        Open-List; foreach ($k in 'QWXZ'.ToCharArray()) { Send-Key ([byte]$k) }; Send-Up 0xA4; Wait-Ui 400; Assert-Active '2' 'letter without match' # 2 4 3 1
+        Open-List; foreach ($k in 'ECL'.ToCharArray()) { Send-Key ([byte]$k) }; 1..3 | ForEach-Object { Send-Key 8 }; Send-Key 0x33; Send-Up 0xA4; Wait-Ui 400; Assert-Active '3' 'search erased' # 3 2 4 1
+        Open-List; Send-Key 0x2E; Wait-Ui 400; Send-Up 0xA4; Wait-Ui 400 # Del closes 2 and selects 4
+        Assert-True $forms[1].IsDisposed 'Del closes the window'; Assert-Active '4' 'Del'
+    }
+    rules = {
+        $saved = 'HKCU:\Software\GreaterAltTab\Rules'; $me = (Get-Process -Id $PID).Path
+        if ($null -ne (Get-ItemProperty $saved -ErrorAction Ignore).$me) { 'A rule already exists for PowerShell: not tested'; return }
+        try {
+            Set-Group $forms[0] 'B'; Set-Group $forms[0] 'A'
+            Stop-Process -Id $proc.Id; $proc.WaitForExit(); $script:proc = Start-Process $Exe -PassThru; Wait-Ui 1800
+            Set-Group $forms[2] 'N'; Set-Group $forms[1] 'N'; Set-Active $forms[0] # 1 4 2 3: 4 got its group from the rule
+            Assert-Steps @(@(1, '4'), @(2, '2')) 'rule after a restart'
+        } finally { if (Test-Path $saved) { Remove-ItemProperty $saved $me -ErrorAction Ignore } }
+    }
+    actions = {
+        Set-Group $forms[1] 'B'; Set-Group $forms[0] 'B'
+        Open-GroupMenu $forms[0]; Send-Key 0x4D; Wait-Ui 500 # M
+        Assert-True ($forms[0].WindowState -eq 'Minimized' -and $forms[1].WindowState -eq 'Minimized' -and $forms[2].WindowState -ne 'Minimized') 'group minimized'
+        $forms[0].WindowState = 'Normal'; $forms[1].WindowState = 'Normal'; Wait-Ui 300
+        Open-GroupMenu $forms[0]; Click-Item 'Close group (2)'
+        Assert-True ($forms[0].IsDisposed -and $forms[1].IsDisposed -and -not $forms[2].IsDisposed -and -not $forms[3].IsDisposed) 'group closed'
+    }
+    shortcut = {
+        $key = 'HKCU:\Software\GreaterAltTab'; $old = (Get-ItemProperty $key -ErrorAction Ignore).Hotkey
+        if ($old) { 'The shortcut was already changed: not tested'; return }
+        try {
+            Click-Menu 'Change group shortcut (Ctrl+Alt+G)...'
+            Send-Down 0x11; Send-Down 0x12; Send-Key 0x48; Send-Up 0x12; Send-Up 0x11; Wait-Ui 400 # Ctrl+Alt+H
+            Assert-True ((Get-ItemProperty $key).Hotkey -eq [int][Windows.Forms.Keys]'Control, Alt, H') 'shortcut saved'
+            $script:hotkeyVk = 0x48; Set-Group $forms[3] 'B'; Set-Group $forms[0] 'B' # 1 4 2 3
+            Assert-Steps @(@(2, '2'), @(1, '1'), @(1, '4')) 'new shortcut' # 2 1 4 3, 1 4 2 3
+        } finally { $script:hotkeyVk = 0x47; Remove-ItemProperty $key Hotkey -ErrorAction Ignore }
     }
     groups = {
         Set-Group $forms[1] 'B'; Set-Group $forms[0] 'B'; Set-Group $forms[3] 'E'; Set-Group $forms[2] 'E' # 3 4 1 2

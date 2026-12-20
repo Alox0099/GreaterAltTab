@@ -1,13 +1,16 @@
 // Replaces Alt+Tab: activating a window of a group brings the whole group to the front of the list, right behind it.
-// Alt+Tab / Alt+Shift+Tab: navigate, Esc: cancel. Ctrl+Alt+G: pick the color (the group) of the active window.
+// Alt+Tab / Alt+Shift+Tab: navigate, Esc: cancel. Ctrl+Alt+G (can be changed): pick the color (the group) of the active window.
 // Mouse: click the tray icon to open the list, then click: activate, right-click: pick the color, drag: reorder, X: close the window.
-// shortcut: groups are forgotten on exit; save them by application and title if that becomes a problem.
+// Keys while the list is open: 1-9: activate, letters: search, Del: close the window, Left/Right: navigate, Enter: activate.
+// shortcut: groups are forgotten on exit, except "Always for this application"; save them by title if that becomes a problem.
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using System.Security;
 using System.Text;
+using System.Text.Json;
+using System.Globalization;
 using Microsoft.Win32;
 
 ApplicationConfiguration.Initialize();
@@ -15,6 +18,16 @@ if (args is [var arg] && int.TryParse(arg, out int previous)) // restarted as ad
 {
     try { Process.GetProcessById(previous).WaitForExit(5000); }
     catch (ArgumentException) { } // already closed
+}
+Mutex single;
+bool first;
+try { single = new Mutex(true, "GreaterAltTab", out first); }
+catch (UnauthorizedAccessException) { (single, first) = (new Mutex(), false); } // held by an administrator instance
+using var instance = single;
+if (!first)
+{
+    MessageBox.Show("GreaterAltTab is already running (icon near the clock).", "GreaterAltTab");
+    return;
 }
 try
 {
@@ -36,6 +49,11 @@ class Switcher : Form
     [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, ref KeyInfo key);
     [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string? name);
     [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr hwnd, int id, uint mods, uint vk);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hwnd, int id);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr process, uint flags, StringBuilder path, ref int size);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
     [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
@@ -68,7 +86,8 @@ class Switcher : Form
 
     const int WM_HOTKEY = 0x312, WM_GETICON = 0x7F, WM_CLOSE = 0x10, WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104;
     const int WS_EX_TOPMOST = 0x8, WS_EX_TRANSPARENT = 0x20, WS_EX_TOOLWINDOW = 0x80, WS_EX_APPWINDOW = 0x40000, WS_EX_NOACTIVATE = 0x8000000;
-    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", SettingsKey = @"Software\GreaterAltTab";
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", SettingsKey = @"Software\GreaterAltTab", RulesKey = SettingsKey + @"\Rules";
+    const string Releases = "https://github.com/Alox0099/GreaterAltTab/releases/latest", LatestApi = "https://api.github.com/repos/Alox0099/GreaterAltTab/releases/latest";
 
     record Window(IntPtr Root, IntPtr Target); // main window, window to activate (its dialog, if any)
 
@@ -120,11 +139,15 @@ class Switcher : Form
         return swatch;
     });
 
-    readonly Dictionary<IntPtr, int> group = []; // window -> index in Colors
+    readonly Dictionary<IntPtr, int> group = []; // window -> index in Colors, -1: none; read it with GroupOf
+    readonly Dictionary<string, int> rules = new(StringComparer.OrdinalIgnoreCase); // exe path -> color given to all its windows
+    Keys hotkey = Keys.Control | Keys.Alt | Keys.G;
     readonly ContextMenuStrip groupMenu = new();
     bool reopenMenu;
     List<IntPtr> recent; // most recent first
-    List<Tile>? tiles;
+    List<Tile>? tiles;     // shown, so never empty while the list is open
+    List<Tile> all = [];   // same list, unless a search hides some
+    string filter = "";
     int index;
     bool open, paused;
     bool followActive; // list on the active window's screen instead of the main screen
@@ -147,6 +170,8 @@ class Switcher : Form
     List<Tile> before = []; // order before the drag, restored outside the list
     readonly Ghost ghost = new();
     readonly System.Windows.Forms.Timer animation = new() { Interval = 15 };
+    readonly ToolStripMenuItem update = new("Check for updates");
+    bool updateFound;
     readonly NotifyIcon tray = new() { Text = "GreaterAltTab (click: window list)", Visible = true };
     readonly WinEventProc onForeground; // fields: the GC must not free these delegates
     readonly KeyboardProc onKey;
@@ -194,14 +219,87 @@ class Switcher : Form
             covered = IntPtr.Zero;
         };
 
-        if (!RegisterHotKey(Handle, 1, 0x1 | 0x2 | 0x4000, 'G')) // Alt | Ctrl | no repeat
-            throw new Win32Exception(0, "Ctrl+Alt+G is already taken. GreaterAltTab may already be running (icon near the clock).");
         if (SetWinEventHook(3, 3, IntPtr.Zero, onForeground, 0, 0, 0) == IntPtr.Zero) // EVENT_SYSTEM_FOREGROUND
             throw new Win32Exception(0, "Cannot track the active window.");
         if (SetWindowsHookEx(13, onKey, GetModuleHandle(null), 0) == IntPtr.Zero) // WH_KEYBOARD_LL
             throw new Win32Exception(Marshal.GetLastWin32Error());
         recent = ListWindows().ConvertAll(w => w.Root);
+        _ = CheckUpdates(false);
+        if (!SetHotkey(hotkey)) MessageBox.Show($"{KeyName(hotkey)} is already taken by another application. Choose another group shortcut in the menu of the icon near the clock.", Text);
     }
+
+    static string KeyName(Keys keys) => new KeysConverter().ConvertToInvariantString(keys)!;
+
+    bool SetHotkey(Keys keys)
+    {
+        uint mods = 0x4000; // no repeat
+        if (keys.HasFlag(Keys.Alt)) mods |= 1;
+        if (keys.HasFlag(Keys.Control)) mods |= 2;
+        if (keys.HasFlag(Keys.Shift)) mods |= 4;
+        UnregisterHotKey(Handle, 1);
+        return RegisterHotKey(Handle, 1, mods, (uint)(keys & Keys.KeyCode));
+    }
+
+    void ChooseHotkey()
+    {
+        var label = new Label { Text = $"Current shortcut: {KeyName(hotkey)}\n\nPress the new one, or Esc to cancel.", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
+        using var dialog = new Form { Text = "Group shortcut", ClientSize = new(LogicalToDeviceUnits(340), LogicalToDeviceUnits(120)), FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false, StartPosition = FormStartPosition.CenterScreen, TopMost = true, KeyPreview = true };
+        dialog.Controls.Add(label);
+        var chosen = Keys.None;
+        dialog.KeyDown += (_, e) =>
+        {
+            e.SuppressKeyPress = true;
+            if (e.KeyCode is Keys.ControlKey or Keys.Menu or Keys.ShiftKey or Keys.LWin or Keys.RWin or Keys.None) return; // None: the unassigned MaskKey
+            if (e.KeyCode != Keys.Escape)
+            {
+                if (!e.Control && !e.Alt) // would take the key away from every application
+                {
+                    label.Text = "The shortcut must include Ctrl or Alt.";
+                    return;
+                }
+                chosen = e.KeyData;
+            }
+            dialog.Close();
+        };
+        UnregisterHotKey(Handle, 1); // so that the current one can be pressed again
+        dialog.Shown += (_, _) => Activate(dialog.Handle);
+        dialog.ShowDialog();
+        if (chosen != Keys.None && SetHotkey(chosen))
+        {
+            hotkey = chosen;
+            using var settings = Registry.CurrentUser.CreateSubKey(SettingsKey);
+            settings.SetValue("Hotkey", (int)hotkey);
+            return;
+        }
+        SetHotkey(hotkey);
+        if (chosen != Keys.None) MessageBox.Show($"{KeyName(chosen)} is already taken by another application.", Text);
+    }
+
+    // Only tells that a version exists: downloading and installing stay the user's decision.
+    async Task CheckUpdates(bool asked)
+    {
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("GreaterAltTab");
+            using var json = JsonDocument.Parse(await http.GetStringAsync(LatestApi));
+            if (!Version.TryParse(json.RootElement.GetProperty("tag_name").GetString()?.TrimStart('v'), out var latest)) throw new JsonException();
+            if (latest > typeof(Switcher).Assembly.GetName().Version)
+            {
+                update.Text = $"Download version {latest}...";
+                updateFound = true;
+                tray.ShowBalloonTip(10000, Text, $"Version {latest} is available. Click here to download it.", ToolTipIcon.Info);
+            }
+            else if (asked) tray.ShowBalloonTip(5000, Text, "You have the latest version.", ToolTipIcon.Info);
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            if (asked) tray.ShowBalloonTip(5000, Text, "Could not check for updates. Try again later.", ToolTipIcon.Warning);
+        }
+    }
+
+    // Through Explorer, so that the browser does not inherit our administrator rights.
+    static void OpenReleases() => Process.Start("explorer.exe", Releases);
 
     protected override void Dispose(bool disposing)
     {
@@ -216,7 +314,10 @@ class Switcher : Form
         ChangeWindowMessageFilter(RegisterWindowMessage("TaskbarCreated"), 1);
         var pause = new ToolStripMenuItem("Pause (use Windows Alt+Tab)") { CheckOnClick = true };
         pause.CheckedChanged += (_, _) => paused = pause.Checked;
-        var clear = new ToolStripMenuItem("", null, (_, _) => group.Clear());
+        var clear = new ToolStripMenuItem("", null, (_, _) =>
+        {
+            foreach (var w in ListWindows()) group[w.Root] = -1; // "Always" rules still apply to windows opened later
+        });
         var startup = new ToolStripMenuItem("Start with Windows");
         startup.Click += (_, _) =>
         {
@@ -235,7 +336,17 @@ class Switcher : Form
             catch (Win32Exception) { return; } // declined in the Windows prompt: stay as is
             Application.Exit();
         };
-        using (var settings = Registry.CurrentUser.OpenSubKey(SettingsKey)) followActive = settings?.GetValue("FollowActive") is 1;
+        using (var settings = Registry.CurrentUser.OpenSubKey(SettingsKey))
+        {
+            followActive = settings?.GetValue("FollowActive") is 1;
+            if (settings?.GetValue("Hotkey") is int saved) hotkey = (Keys)saved;
+        }
+        using (var saved = Registry.CurrentUser.OpenSubKey(RulesKey))
+            foreach (string exe in saved?.GetValueNames() ?? [])
+                if (saved!.GetValue(exe) is int color && color >= 0 && color < Colors.Length) rules[exe] = color;
+        var shortcut = new ToolStripMenuItem("", null, (_, _) => BeginInvoke(ChooseHotkey)); // BeginInvoke: accessibility tools click from another thread
+        update.Click += (_, _) => BeginInvoke(() => { if (updateFound) OpenReleases(); else _ = CheckUpdates(true); });
+        tray.BalloonTipClicked += (_, _) => { if (updateFound) OpenReleases(); };
         var follow = new ToolStripMenuItem("Show list on the active window's screen") { CheckOnClick = true, Checked = followActive };
         follow.CheckedChanged += (_, _) =>
         {
@@ -244,12 +355,14 @@ class Switcher : Form
             settings.SetValue("FollowActive", followActive ? 1 : 0);
         };
         var menu = new ContextMenuStrip();
-        menu.Items.AddRange([pause, clear, follow, startup, admin, new ToolStripSeparator(), new ToolStripMenuItem("Quit", null, (_, _) => Application.Exit())]);
+        menu.Items.AddRange([pause, clear, follow, shortcut, startup, admin, update, new ToolStripSeparator(), new ToolStripMenuItem("Quit", null, (_, _) => Application.Exit())]);
         menu.Opening += (_, _) =>
         {
             ForgetClosed();
-            clear.Text = $"Clear groups ({group.Count})";
-            clear.Enabled = group.Count > 0;
+            int grouped = ListWindows().Count(w => GroupOf(w.Root) >= 0);
+            clear.Text = $"Clear groups ({grouped})";
+            clear.Enabled = grouped > 0;
+            shortcut.Text = $"Change group shortcut ({KeyName(hotkey)})...";
             using var key = Registry.CurrentUser.OpenSubKey(RunKey);
             startup.Checked = key?.GetValue(Text) is string path && path.Trim('"') == Environment.ProcessPath || HasTask();
         };
@@ -363,7 +476,7 @@ class Switcher : Form
         IntPtr active = Root(hwnd);
         if (active == IntPtr.Zero) return;
         var front = new List<IntPtr> { active };
-        if (group.TryGetValue(active, out int color)) front.AddRange(recent.Where(w => w != active && group.TryGetValue(w, out int c) && c == color));
+        if (GroupOf(active) is >= 0 and var color) front.AddRange(recent.Where(w => w != active && GroupOf(w) == color));
         recent = front.Concat(recent.Except(front)).Where(IsWindow).ToList();
         ForgetClosed();
     }
@@ -380,19 +493,85 @@ class Switcher : Form
         ShowGroupMenu();
     }
 
+    static string ExeOf(IntPtr hwnd)
+    {
+        GetWindowThreadProcessId(hwnd, out uint pid);
+        IntPtr process = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (process == IntPtr.Zero) return "";
+        var path = new StringBuilder(1024);
+        int size = path.Capacity;
+        bool ok = QueryFullProcessImageNameW(process, 0, path, ref size);
+        CloseHandle(process);
+        return ok ? path.ToString() : "";
+    }
+
+    // The first time a window is seen, its application's rule decides.
+    int GroupOf(IntPtr hwnd)
+    {
+        if (!group.TryGetValue(hwnd, out int color)) group[hwnd] = color = rules.GetValueOrDefault(ExeOf(hwnd), -1);
+        return color;
+    }
+
+    void SetGroup(IntPtr hwnd, int color)
+    {
+        string exe = ExeOf(hwnd);
+        if (color >= 0 && rules.ContainsKey(exe)) SetRule(exe, color);
+        else group[hwnd] = color;
+        Invalidate();
+    }
+
+    void SetRule(string exe, int color)
+    {
+        using var saved = Registry.CurrentUser.CreateSubKey(RulesKey);
+        if (color < 0)
+        {
+            rules.Remove(exe); // windows already grouped stay so
+            saved.DeleteValue(exe, false);
+            return;
+        }
+        rules[exe] = color;
+        saved.SetValue(exe, color);
+        foreach (var w in group.Keys.ToList()) if (ExeOf(w).Equals(exe, StringComparison.OrdinalIgnoreCase)) group[w] = color;
+    }
+
+    void MinimizeGroup(int color)
+    {
+        foreach (var w in ListWindows().Where(w => GroupOf(w.Root) == color)) ShowWindowAsync(w.Root, 6); // SW_MINIMIZE
+        if (tiles == null) return;
+        index = tiles.FindIndex(t => GroupOf(t.Window.Root) != color);
+        if (index >= 0) Commit(); else CloseList();
+    }
+
+    void CloseGroup(int color)
+    {
+        if (tiles != null) foreach (var t in all.Where(t => GroupOf(t.Window.Root) == color).ToList()) CloseWindow(t);
+        else foreach (var w in ListWindows().Where(w => GroupOf(w.Root) == color)) PostMessageW(w.Target, WM_CLOSE, 0, 0);
+    }
+
     void FillGroupMenu(IntPtr hwnd)
     {
         ForgetClosed();
-        int current = group.GetValueOrDefault(hwnd, -1);
+        var counts = ListWindows().ToLookup(w => GroupOf(w.Root));
+        int current = GroupOf(hwnd);
         while (groupMenu.Items.Count > 0) groupMenu.Items[0].Dispose(); // also removes it from the menu
         for (int i = 0; i < Colors.Length; i++)
         {
             int color = i;
-            string count = group.Values.Count(c => c == color) is > 0 and var n ? $" ({n})" : "";
-            groupMenu.Items.Add(new ToolStripMenuItem(Colors[i].Name + count, Swatches[i], (_, _) => { group[hwnd] = color; Invalidate(); }) { Checked = color == current });
+            string count = counts[i].Count() is > 0 and var n ? $" ({n})" : "";
+            groupMenu.Items.Add(new ToolStripMenuItem(Colors[i].Name + count, Swatches[i], (_, _) => SetGroup(hwnd, color)) { Checked = color == current });
         }
+        groupMenu.Items.Add(new ToolStripMenuItem("&No group", null, (_, _) => SetGroup(hwnd, -1)) { Checked = current < 0 });
         groupMenu.Items.Add(new ToolStripSeparator());
-        groupMenu.Items.Add(new ToolStripMenuItem("&No group", null, (_, _) => { group.Remove(hwnd); Invalidate(); }) { Checked = current < 0 });
+        string exe = ExeOf(hwnd), name = Path.GetFileName(exe);
+        bool rule = rules.ContainsKey(exe);
+        groupMenu.Items.Add(new ToolStripMenuItem($"&Always for this application ({name.Replace("&", "&&")})", null, (_, _) => SetRule(exe, rule ? -1 : current))
+        {
+            Checked = rule,
+            Enabled = rule || current >= 0 && exe != "" && !name.Equals("ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase) // shared by all Store apps
+        });
+        if (current < 0) return;
+        groupMenu.Items.Add(new ToolStripMenuItem($"&Minimize group ({counts[current].Count()})", null, (_, _) => BeginInvoke(() => MinimizeGroup(current))));
+        groupMenu.Items.Add(new ToolStripMenuItem($"Close group ({counts[current].Count()})", null, (_, _) => BeginInvoke(() => CloseGroup(current)))); // no key: too easy to hit by mistake
     }
 
     void ShowGroupMenu()
@@ -416,10 +595,11 @@ class Switcher : Form
                 BeginInvoke(() => Step(step));
                 return 1;
             }
-            if ((open || held) && !groupMenu.Visible && down && key.Vk == 0x1B)
+            // Alt is checked so that a missed release can never swallow normal typing; Esc always gets out.
+            if (down && (held || open && (alt || key.Vk == 0x1B)) && !groupMenu.Visible && GetAsyncKeyState(0x11) >= 0 && ListKey(key.Vk) is { } action)
             {
-                open = false;
-                BeginInvoke(Cancel);
+                if (key.Vk is 0x1B or 0x0D || Digit(key.Vk) > 0) open = false; // these close the list: releasing Alt must do nothing more
+                BeginInvoke(action);
                 return 1;
             }
             if (open && !down && key.Vk is 0x12 or 0xA4 or 0xA5)
@@ -429,6 +609,58 @@ class Switcher : Form
             }
         }
         return CallNextHookEx(IntPtr.Zero, code, wParam, ref key);
+    }
+
+    static int Digit(uint vk) => vk is >= 0x31 and <= 0x39 ? (int)vk - 0x30 : vk is >= 0x61 and <= 0x69 ? (int)vk - 0x60 : 0; // top row, keypad
+
+    Action? ListKey(uint vk) => vk switch
+    {
+        0x1B => Cancel,
+        0x0D => Commit,
+        0x2E => CloseSelected,
+        0x25 => () => { if (tiles != null) Step(-1); },
+        0x27 => () => { if (tiles != null) Step(1); },
+        0x08 => () => { if (filter != "") Search(filter[..^1]); },
+        0x20 => () => { if (filter != "") Search(filter + " "); },
+        >= 0x41 and <= 0x5A => () => Search(filter + char.ToLowerInvariant((char)vk)),
+        _ when Digit(vk) is > 0 and var n => () => JumpTo(n - 1),
+        _ => null
+    };
+
+    void JumpTo(int i)
+    {
+        if (tiles == null) return;
+        if (i >= tiles.Count)
+        {
+            Cancel();
+            return;
+        }
+        index = i;
+        Commit();
+    }
+
+    void CloseSelected()
+    {
+        if (tiles == null || !CloseWindow(tiles[index], false)) return;
+        index = (index + 1) % tiles.Count; // releasing Alt must not activate a window that is closing
+        Invalidate();
+    }
+
+    // Keeps the windows whose title or application contains the text. A letter that would leave none is ignored.
+    void Search(string text)
+    {
+        if (tiles == null || dragging || chosen != null) return;
+        bool Has(string s) => CultureInfo.CurrentCulture.CompareInfo.IndexOf(s, text, CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace) >= 0;
+        var found = text == "" ? all : all.Where(t => Has(t.Title) || Has(Path.GetFileNameWithoutExtension(ExeOf(t.Window.Root)))).ToList();
+        if (found.Count == 0) return;
+        Land();
+        var shown = tiles;
+        (filter, tiles) = (text, found);
+        pressed = hovered = null;
+        index = found.Count > 1 && found[0] == all[0] ? 1 : 0; // not the active window, when there is a choice
+        Place();
+        foreach (var t in found.Except(shown)) t.Shown = t.Bounds.Location;
+        animation.Start();
     }
 
     static void MaskKey() { keybd_event(0xE8, 0, 0, 0); keybd_event(0xE8, 0, 2, 0); } // unassigned key
@@ -442,6 +674,7 @@ class Switcher : Form
             tiles = ListWindows()
                 .OrderBy(w => recent.IndexOf(w.Root) is >= 0 and var n ? n : int.MaxValue)
                 .Select(w => new Tile(w, Title(w.Target))).ToList();
+            all = tiles;
             // From the desktop, the first Tab goes to the first window.
             index = tiles.Count > 0 && tiles[0].Window.Root == Root(foreground) ? 0 : step > 0 ? -1 : 0;
         }
@@ -486,7 +719,7 @@ class Switcher : Form
 
     void ShowThumbs()
     {
-        foreach (var t in tiles!) ShowThumb(t.Thumb, Zoomed(t, t.Preview, t.Offset), t != lifted);
+        foreach (var t in all) ShowThumb(t.Thumb, Zoomed(t, t.Preview, t.Offset), t != lifted && tiles!.Contains(t));
         if (lifted != null) ShowThumb(ghostThumb, lifted.Preview with { Location = lifted.Preview.Location - (Size)lifted.Bounds.Location }, true);
     }
 
@@ -557,19 +790,20 @@ class Switcher : Form
         Invalidate();
     }
 
-    void CloseWindow(Tile tile)
+    bool CloseWindow(Tile tile, bool hold = true)
     {
-        Hold();
+        if (hold) Hold();
         // Only asks, so the application can still offer to save. Refused for an administrator window if we are not one.
-        if (!PostMessageW(tile.Window.Target, WM_CLOSE, 0, 0)) return;
+        if (!PostMessageW(tile.Window.Target, WM_CLOSE, 0, 0)) return false;
         tile.Closing = true;
         animation.Start();
         closing.Start();
+        return true;
     }
 
     void CheckClosing()
     {
-        foreach (var t in tiles!.Where(t => t.Closing).ToList())
+        foreach (var t in all.Where(t => t.Closing).ToList())
         {
             IntPtr hwnd = t.Window.Target;
             if (IsWindow(hwnd) && IsWindowVisible(hwnd))
@@ -583,7 +817,7 @@ class Switcher : Form
             Remove(t);
             if (tiles == null) return;
         }
-        if (!tiles!.Exists(t => t.Closing)) closing.Stop();
+        if (!all.Exists(t => t.Closing)) closing.Stop();
     }
 
     void Remove(Tile tile)
@@ -599,17 +833,23 @@ class Switcher : Form
         hovered = closePressed = null;
         var selected = tiles![index];
         int at = tiles.IndexOf(tile);
-        tiles.RemoveAt(at);
+        all.Remove(tile);
+        tiles.Remove(tile); // already done when no search is active: both are the same list
         before.Remove(tile);
         if (tile.Thumb != IntPtr.Zero) DwmUnregisterThumbnail(tile.Thumb);
         tile.Icon?.Dispose();
-        if (tiles.Count == 0)
+        if (all.Count == 0)
         {
             CloseList();
             return;
         }
-        index = selected == tile ? Math.Min(at, tiles.Count - 1) : tiles.IndexOf(selected);
-        if (covered == tile.Window.Target) covered = tiles[0].Window.Target; // Esc must go back to a window that still exists
+        if (covered == tile.Window.Target) covered = all[0].Window.Target; // Esc must go back to a window that still exists
+        if (tiles.Count == 0) // the search has nothing left to show
+        {
+            Search("");
+            return;
+        }
+        index = selected == tile ? Math.Clamp(at, 0, tiles.Count - 1) : tiles.IndexOf(selected);
         Place();
         animation.Start();
         Invalidate();
@@ -648,7 +888,7 @@ class Switcher : Form
     // Lays the tiles out in centered rows and returns the list's size.
     Size Arrange(int maxWidth)
     {
-        int pad = Px(10), header = Px(32), height = Px(150), x = pad, y = pad;
+        int pad = Px(10), header = Px(32), height = Px(150), x = pad, y = pad + (filter == "" ? 0 : Px(30));
         var rows = new List<List<Tile>> { new() };
         foreach (var t in tiles!)
         {
@@ -678,12 +918,14 @@ class Switcher : Form
     void CloseList()
     {
         Visible = false;
-        foreach (var t in tiles ?? [])
+        foreach (var t in all)
         {
             if (t.Thumb != IntPtr.Zero) DwmUnregisterThumbnail(t.Thumb);
             t.Icon?.Dispose();
         }
         tiles = null;
+        all = [];
+        filter = "";
         held = dragging = false;
         pressed = chosen = hovered = closePressed = null;
         closing.Stop();
@@ -719,7 +961,7 @@ class Switcher : Form
         open = false;
         if (!Visible) return;
         held = true;
-        if (covered == IntPtr.Zero) covered = tiles![0].Window.Target;
+        if (covered == IntPtr.Zero) covered = all[0].Window.Target;
         Activate(Handle);
     }
 
@@ -749,7 +991,7 @@ class Switcher : Form
     protected override void OnMouseMove(MouseEventArgs e)
     {
         Hover(e.Location);
-        if (pressed == null || e.Button != MouseButtons.Left) return;
+        if (pressed == null || e.Button != MouseButtons.Left || filter != "") return; // no reordering of a partial list
         var min = SystemInformation.DragSize; // below this, it is a click
         if (!dragging && Math.Abs(e.X - pressedAt.X) < min.Width && Math.Abs(e.Y - pressedAt.Y) < min.Height) return;
         if (!dragging)
@@ -779,7 +1021,7 @@ class Switcher : Form
     {
         if (order.SequenceEqual(tiles!)) return;
         var selected = tiles![index];
-        tiles = [.. order];
+        all = tiles = [.. order];
         index = tiles.IndexOf(selected);
         Place();
         animation.Start();
@@ -832,6 +1074,11 @@ class Switcher : Form
 
     protected override void OnPaint(PaintEventArgs e)
     {
+        if (filter != "")
+        {
+            using var font = new Font("Segoe UI", Math.Max(1, 15 * scale), GraphicsUnit.Pixel);
+            TextRenderer.DrawText(e.Graphics, $"Search: {filter}", font, new Rectangle(0, Px(6), ClientSize.Width, Px(30)), Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        }
         for (int i = 0; i < tiles?.Count; i++)
             if (tiles[i] != lifted) PaintTile(e.Graphics, tiles[i], tiles[i].Offset, i == index);
     }
@@ -841,7 +1088,7 @@ class Switcher : Form
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
         Rectangle bounds = Zoomed(t, t.Bounds, offset), preview = Zoomed(t, t.Preview, offset);
-        Color? color = group.TryGetValue(t.Window.Root, out int c) ? Colors[c].Color : null;
+        Color? color = GroupOf(t.Window.Root) is >= 0 and var c ? Colors[c].Color : null;
         if (selected || color != null)
         {
             using var path = new GraphicsPath();
@@ -865,7 +1112,8 @@ class Switcher : Form
         }
         var text = Rectangle.FromLTRB(left + icon + Px(6), bounds.Top, t == hovered ? close.Left - Px(4) : bounds.Right - Px(8), bounds.Top + header);
         using var font = new Font("Segoe UI", Math.Max(1, 13 * scale), GraphicsUnit.Pixel);
-        TextRenderer.DrawText(g, (color != null ? "\u25CF " : "") + t.Title, font, text, Color.White,
+        string number = tiles!.IndexOf(t) is < 9 and var n ? $"{n + 1}  " : "";
+        TextRenderer.DrawText(g, number + (color != null ? "\u25CF " : "") + t.Title, font, text, Color.White,
             TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
         if (t.Thumb != IntPtr.Zero) return;
         int big = Px(56);
