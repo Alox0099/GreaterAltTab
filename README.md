@@ -46,3 +46,7 @@ pwsh -File .\build.ps1    # create the installer in dist
 ```
 
 `test.ps1 -Only mouse,drag` only runs these sections.
+
+## License
+
+[MIT](LICENSE)
