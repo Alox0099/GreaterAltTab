@@ -1,4 +1,4 @@
-# Creates dist\GreaterAltTab-Setup-<version>.exe. Requires the .NET 9 SDK and Inno Setup 6 (winget install JRSoftware.InnoSetup).
+# Creates dist\GreaterAltTab-Setup-<version>.exe. Requires the .NET 10 SDK and Inno Setup 6 (winget install JRSoftware.InnoSetup).
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-Location $PSScriptRoot

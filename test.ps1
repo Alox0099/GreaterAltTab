@@ -1,10 +1,9 @@
 # Real test: opens 4 windows and sends real Alt+Tabs, clicks and drags. Do not touch the keyboard or mouse meanwhile.
 # Build first: dotnet build -c Release. Quit the application if it is running.
-# -Only mouse,drag: only these sections (keyboard, typing, groups, rules, actions, shortcut, game, minimized, mouse, drag, close, screen, admin); all by default.
+# -Only mouse,drag: only these sections (keyboard, typing, groups, rules, startup, actions, shortcut, game, minimized, mouse, drag, close, screen, admin); all by default.
 # -Capture <file.png>: saves a picture of the list during a drag.
 # -Exe <path>: tests another build, such as the installed one.
-# -Minimized: minimizes window 2 at the start of the keyboard section.
-param([string[]]$Only, [switch]$Minimized, [string]$Capture, [string]$Exe = "$PSScriptRoot\bin\Release\net9.0-windows\GreaterAltTab.exe")
+param([string[]]$Only, [string]$Capture, [string]$Exe = "$PSScriptRoot\bin\Release\net10.0-windows\GreaterAltTab.exe")
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -Namespace T -Name U -MemberDefinition @'
@@ -137,7 +136,6 @@ function Assert-List($expected, $step) {
 $sections = [ordered]@{
     keyboard = {
         Set-Group $forms[1] 'B'; Set-Group $forms[0] 'B'
-        if ($Minimized) { $forms[1].WindowState = 'Minimized'; Wait-Ui 500; Set-Active $forms[0] }
         Open-List; Send-Escape; Send-Up 0xA4; Wait-Ui 100
         Assert-Active '1' 'Esc'
         Assert-Steps @(
@@ -167,14 +165,25 @@ $sections = [ordered]@{
         Assert-True $forms[1].IsDisposed 'Del closes the window'; Assert-Active '4' 'Del'
     }
     rules = {
-        $saved = 'HKCU:\Software\GreaterAltTab\Rules'; $me = (Get-Process -Id $PID).Path
+        $saved = 'HKCU:\Software\GreaterAltTab\Rules'; $me = (Get-Process -Id $PID).Path -replace '\d+(\.\d+)+', '*'; $old = 'C:\GreaterAltTab test\app-1.0.1\x.exe'; $new = 'C:\GreaterAltTab test\app-*\x.exe'
         if ($null -ne (Get-ItemProperty $saved -ErrorAction Ignore).$me) { 'A rule already exists for PowerShell: not tested'; return }
         try {
             Set-Group $forms[0] 'B'; Set-Group $forms[0] 'A'
+            Set-ItemProperty $saved $old 2 # as saved by 1.2.0
             Stop-Process -Id $proc.Id; $proc.WaitForExit(); $script:proc = Start-Process $Exe -PassThru; Wait-Ui 1800
             Set-Group $forms[2] 'N'; Set-Group $forms[1] 'N'; Set-Active $forms[0] # 1 4 2 3: 4 got its group from the rule
             Assert-Steps @(@(1, '4'), @(2, '2')) 'rule after a restart'
-        } finally { if (Test-Path $saved) { Remove-ItemProperty $saved $me -ErrorAction Ignore } }
+            $kept = (Get-Item $saved).Property; Assert-True ($new -in $kept -and $old -notin $kept) 'version removed from a saved rule'
+        } finally { if (Test-Path $saved) { foreach ($rule in $me, $old, $new) { Remove-ItemProperty $saved $rule -ErrorAction Ignore } } }
+    }
+    startup = { # the administrator case is in the admin section
+        if ([Environment]::IsPrivilegedProcess -or (Get-ScheduledTask GreaterAltTab -ErrorAction Ignore)) { 'Administrator, or startup task present: not tested'; return }
+        $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'; $before = (Get-ItemProperty $run).GreaterAltTab
+        try {
+            Remove-ItemProperty $run GreaterAltTab -ErrorAction Ignore
+            Click-Menu 'Start with Windows'; Assert-True ((Get-ItemProperty $run).GreaterAltTab -eq "`"$($proc.Path)`"") 'startup added'
+            Click-Menu 'Start with Windows'; Assert-True ($null -eq (Get-ItemProperty $run).GreaterAltTab) 'startup removed'
+        } finally { if ($before) { Set-ItemProperty $run GreaterAltTab $before } else { Remove-ItemProperty $run GreaterAltTab -ErrorAction Ignore } }
     }
     actions = {
         Set-Group $forms[1] 'B'
@@ -209,7 +218,10 @@ $sections = [ordered]@{
         Set-Group $forms[3] 'E' # 4 1 2 3
         $game = [Windows.Forms.Form]@{ Text = '5'; FormBorderStyle = 'None'; StartPosition = 'Manual'; Bounds = [Windows.Forms.Screen]::PrimaryScreen.Bounds; BackColor = 'Black' }
         try {
-            $game.Show(); $names[$game.Handle] = '5'; Set-Active $game
+            $game.Show(); $names[$game.Handle] = '5'
+            Open-GroupMenu $game; $mouse = [Windows.Forms.Cursor]::Position # a fullscreen window that stays: one click closes the menu
+            [Windows.Forms.Cursor]::Position = [Drawing.Point]::new(20, 20); Send-Mouse 2; Send-Mouse 4; Wait-Ui 500
+            [Windows.Forms.Cursor]::Position = $mouse; Assert-Active '5' 'click beside the palette'; Set-Active $game
             $game.add_Deactivate({ $this.WindowState = 'Minimized' })
             Set-Group $game 'E' # 5 4 1 2 3
             Assert-True ($game.WindowState -ne 'Minimized') 'game back after the menu'
@@ -223,6 +235,8 @@ $sections = [ordered]@{
         $forms[2].WindowState = 'Minimized'; Wait-Ui 500; Set-Active $forms[0]
         Open-List; Click-Three 2 4; Send-Up 0xA4; Wait-Ui 400 # fails if the image of 3 is not in the list
         Assert-Active '3' 'minimized, click'; Assert-True ($forms[2].WindowState -eq 'Normal') 'window restored'
+        $forms[1].WindowState = 'Minimized'; Wait-Ui 500; Set-Active $forms[0] # 1 3 2 4
+        Assert-Steps @(, @(2, '2')) 'minimized'; Assert-True ($forms[1].WindowState -eq 'Normal') 'window restored with the keyboard'
         $never = [Windows.Forms.Form]@{ Text = 'Qwxz'; WindowState = 'Minimized' } # never shown: Windows has no image of it
         try {
             $never.Show(); Wait-Ui 500; Set-Active $forms[0]

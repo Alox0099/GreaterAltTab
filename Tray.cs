@@ -118,9 +118,16 @@ partial class Switcher
             followActive = settings?.GetValue("FollowActive") is 1;
             if (settings?.GetValue("Hotkey") is int saved) hotkey = (Keys)saved;
         }
-        using (var saved = Registry.CurrentUser.OpenSubKey(RulesKey))
+        using (var saved = Registry.CurrentUser.OpenSubKey(RulesKey, true))
             foreach (string exe in saved?.GetValueNames() ?? [])
-                if (saved!.GetValue(exe) is int color && color >= 0 && color < Colors.Length) rules[exe] = color;
+            {
+                if (saved!.GetValue(exe) is not int color || color < 0 || color >= Colors.Length) continue;
+                string key = Unversioned(exe);
+                rules[key] = color;
+                if (key == exe) continue;
+                saved.SetValue(key, color); // saved with its version by 1.2.0 or older
+                saved.DeleteValue(exe);
+            }
         var shortcut = new ToolStripMenuItem("", null, (_, _) => BeginInvoke(ChooseHotkey)); // BeginInvoke: accessibility tools click from another thread
         update.Click += (_, _) => BeginInvoke(() => { if (updateFound) OpenReleases(); else _ = CheckUpdates(true); });
         tray.BalloonTipClicked += (_, _) => { if (updateFound) OpenReleases(); };

@@ -102,7 +102,7 @@ partial class Switcher : Form
                 else CloseList();
                 return;
             }
-            if (!done && reopenMenu)
+            if (!done && reopenMenu && IsIconic(covered))
             {
                 // The game, minimizing itself, gave the focus to another window, which closed the menu.
                 reopenMenu = false;

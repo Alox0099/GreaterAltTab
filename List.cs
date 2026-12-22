@@ -171,7 +171,11 @@ partial class Switcher
             // From the desktop, the first Tab goes to the first window.
             index = tiles.Count > 0 && tiles[0].Window.Root == Root(foreground) ? 0 : step > 0 ? -1 : 0;
         }
-        if (tiles.Count == 0) return;
+        if (tiles.Count == 0)
+        {
+            tiles = null;
+            return;
+        }
         index = (index + step + tiles.Count) % tiles.Count;
         if (open && !Visible) ShowList(foreground); // Alt already released: switch without flashing the list
         Invalidate();

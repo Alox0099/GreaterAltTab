@@ -1,6 +1,7 @@
 // The groups: their colors, the rules of the applications, the menu that picks them.
 using System.Drawing.Drawing2D;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
 partial class Switcher
@@ -85,6 +86,9 @@ partial class Switcher
         ShowGroupMenu();
     }
 
+    // Many applications are updated into a new folder, such as app-1.0.9275: without its version, the path stays the same.
+    static string Unversioned(string exe) => Regex.Replace(exe, @"\d+(\.\d+)+", "*");
+
     static string ExeOf(IntPtr hwnd)
     {
         GetWindowThreadProcessId(hwnd, out uint pid);
@@ -94,7 +98,7 @@ partial class Switcher
         int size = path.Capacity;
         bool ok = QueryFullProcessImageNameW(process, 0, path, ref size);
         CloseHandle(process);
-        return ok ? path.ToString() : "";
+        return ok ? Unversioned(path.ToString()) : "";
     }
 
     // The first time a window is seen, its application's rule decides.
