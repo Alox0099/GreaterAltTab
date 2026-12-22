@@ -131,18 +131,57 @@ class Switcher : Form
         ("&Orange", Color.DarkOrange), ("&Red", Color.Crimson), ("&Purple", Color.MediumOrchid),
     ];
 
-    static readonly Bitmap[] Swatches = Array.ConvertAll(Colors, c =>
+    // The group menu, drawn like the tiles of the list. All sizes follow the font, 13 pixels high at 100%.
+    class MenuStyle : ToolStripRenderer; // draws nothing itself
+
+    // A color (Color.Gray: no group) or an action (null), as a row or as a cell of the palette.
+    class MenuChoice(string text, Color? color, bool cell, Action action) : ToolStripMenuItem(text, null, (_, _) => action())
     {
-        var swatch = new Bitmap(16, 16);
-        using var g = Graphics.FromImage(swatch);
-        g.Clear(c.Color);
-        return swatch;
-    });
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float s = Font.Size / 13;
+            bool selected = Selected && Enabled;
+            var box = RectangleF.Inflate(new(0, 0, Width, Height), -2 * s, -(cell ? 2 : 1) * s);
+            if (cell || selected)
+            {
+                using var path = new GraphicsPath();
+                path.AddRoundedRectangle(box, new SizeF((cell ? 12 : 8) * s, (cell ? 12 : 8) * s));
+                using var fill = new SolidBrush(Color.FromArgb(selected ? 130 : 70, color ?? Color.Gray));
+                g.FillPath(fill, path);
+                using var border = new Pen(selected ? Color.White : color ?? Color.Gray, (selected ? 3 : 1.5f) * s);
+                if (cell) g.DrawPath(border, path);
+            }
+            float size = (cell ? 24 : 14) * s;
+            var dot = new RectangleF(cell ? (Width - size) / 2 : 12 * s, cell ? 12 * s : (Height - size) / 2, size, size);
+            if (color == Color.Gray)
+            {
+                using var ring = new Pen(Color.Silver, 1.5f * s);
+                g.DrawEllipse(ring, dot);
+            }
+            else if (color != null)
+            {
+                using var fill = new SolidBrush(color.Value);
+                g.FillEllipse(fill, dot);
+            }
+            if (Checked)
+            {
+                float x = cell ? Width / 2f : Width - 18 * s, y = cell ? dot.Top + size / 2 : Height / 2f;
+                using var mark = new Pen(cell && color != Color.Gray ? Color.FromArgb(32, 32, 32) : Color.White, 2 * s) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+                g.DrawLines(mark, [new PointF(x - 5 * s, y), new(x - 1.5f * s, y + 3.5f * s), new(x + 5 * s, y - 4 * s)]);
+            }
+            var label = cell ? Rectangle.FromLTRB(0, (int)dot.Bottom, Width, Height - (int)(4 * s)) : Rectangle.FromLTRB((int)(36 * s), 0, Width - (int)(30 * s), Height);
+            TextRenderer.DrawText(g, Text, Font, label, Enabled ? Color.White : Color.Gray,
+                TextFormatFlags.VerticalCenter | (cell ? TextFormatFlags.HorizontalCenter : TextFormatFlags.EndEllipsis) | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        }
+    }
 
     readonly Dictionary<IntPtr, int> group = []; // window -> index in Colors, -1: none; read it with GroupOf
     readonly Dictionary<string, int> rules = new(StringComparer.OrdinalIgnoreCase); // exe path -> color given to all its windows
     Keys hotkey = Keys.Control | Keys.Alt | Keys.G;
-    readonly ContextMenuStrip groupMenu = new();
+    readonly ToolStripDropDown groupMenu = new() { LayoutStyle = ToolStripLayoutStyle.Flow, Renderer = new MenuStyle(), BackColor = Color.FromArgb(32, 32, 32) };
+    Point menuAt;
     bool reopenMenu;
     List<IntPtr> recent; // most recent first
     List<Tile>? tiles;     // shown, so never empty while the list is open
@@ -192,6 +231,7 @@ class Switcher : Form
         int round = 2;
         DwmSetWindowAttribute(Handle, 33, ref round, 4); // rounded corners; ignored before Windows 11
         DwmSetWindowAttribute(ghost.Handle, 33, ref round, 4);
+        DwmSetWindowAttribute(groupMenu.Handle, 33, ref round, 4);
         ghost.Paint += (_, e) => { if (lifted != null) PaintTile(e.Graphics, lifted, new(-lifted.Bounds.X, -lifted.Bounds.Y), true); };
         ghost.Owner = this; // always above the list, even when the list takes the focus
         animation.Tick += (_, _) => Animate();
@@ -487,9 +527,13 @@ class Switcher : Form
     {
         IntPtr hwnd = Root(GetForegroundWindow());
         if (Visible || !ListWindows().Exists(w => w.Root == hwnd)) return; // desktop, taskbar, or this menu already open
-        FillGroupMenu(hwnd);
         covered = GetForegroundWindow();
         reopenMenu = IsFullscreen(covered);
+        GetWindowRect(covered, out var r);
+        var area = Rectangle.Intersect(Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom), Screen.FromHandle(covered).WorkingArea);
+        menuAt = area.Location + area.Size / 2;
+        FillGroupMenu(hwnd, true);
+        menuAt -= groupMenu.PreferredSize / 2;
         ShowGroupMenu();
     }
 
@@ -548,7 +592,8 @@ class Switcher : Form
         else foreach (var w in ListWindows().Where(w => GroupOf(w.Root) == color)) PostMessageW(w.Target, WM_CLOSE, 0, 0);
     }
 
-    void FillGroupMenu(IntPtr hwnd)
+    // At menuAt: a palette over the active window, or a list under the mouse.
+    void FillGroupMenu(IntPtr hwnd, bool palette)
     {
         ForgetClosed();
         var counts = ListWindows().ToLookup(w => GroupOf(w.Root));
@@ -558,25 +603,44 @@ class Switcher : Form
         {
             int color = i;
             string count = counts[i].Count() is > 0 and var n ? $" ({n})" : "";
-            groupMenu.Items.Add(new ToolStripMenuItem(Colors[i].Name + count, Swatches[i], (_, _) => SetGroup(hwnd, color)) { Checked = color == current });
+            groupMenu.Items.Add(new MenuChoice(Colors[i].Name + count, Colors[i].Color, palette, () => SetGroup(hwnd, color)) { Checked = color == current });
         }
-        groupMenu.Items.Add(new ToolStripMenuItem("&No group", null, (_, _) => SetGroup(hwnd, -1)) { Checked = current < 0 });
-        groupMenu.Items.Add(new ToolStripSeparator());
+        groupMenu.Items.Add(new MenuChoice("&No group", Color.Gray, palette, () => SetGroup(hwnd, -1)) { Checked = current < 0 });
         string exe = ExeOf(hwnd), name = Path.GetFileName(exe);
         bool rule = rules.ContainsKey(exe);
-        groupMenu.Items.Add(new ToolStripMenuItem($"&Always for this application ({name.Replace("&", "&&")})", null, (_, _) => SetRule(exe, rule ? -1 : current))
+        groupMenu.Items.Add(new MenuChoice($"&Always for this application ({name.Replace("&", "&&")})", null, false, () => SetRule(exe, rule ? -1 : current))
         {
             Checked = rule,
             Enabled = rule || current >= 0 && exe != "" && !name.Equals("ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase) // shared by all Store apps
         });
-        if (current < 0) return;
-        groupMenu.Items.Add(new ToolStripMenuItem($"&Minimize group ({counts[current].Count()})", null, (_, _) => BeginInvoke(() => MinimizeGroup(current))));
-        groupMenu.Items.Add(new ToolStripMenuItem($"Close group ({counts[current].Count()})", null, (_, _) => BeginInvoke(() => CloseGroup(current)))); // no key: too easy to hit by mistake
+        if (current >= 0)
+        {
+            groupMenu.Items.Add(new MenuChoice($"&Minimize group ({counts[current].Count()})", null, false, () => BeginInvoke(() => MinimizeGroup(current))));
+            groupMenu.Items.Add(new MenuChoice($"Close group ({counts[current].Count()})", null, false, () => BeginInvoke(() => CloseGroup(current)))); // no key: too easy to hit by mistake
+        }
+
+        float s = ScaleAt(menuAt);
+        int Dip(float value) => (int)(value * s);
+        groupMenu.Font = new Font("Segoe UI", 13 * s, GraphicsUnit.Pixel);
+        groupMenu.Padding = new(Dip(8));
+        int width = palette ? Dip(84) * (Colors.Length + 1) : groupMenu.Items.Cast<ToolStripItem>().Max(i => TextRenderer.MeasureText(i.Text, groupMenu.Font).Width) + Dip(66);
+        groupMenu.MaximumSize = new(width + groupMenu.Padding.Horizontal, 0); // its automatic width is twice too large
+        var flow = (FlowLayoutSettings)groupMenu.LayoutSettings!;
+        (flow.FlowDirection, flow.WrapContents) = (FlowDirection.LeftToRight, true);
+        for (int i = 0; i < groupMenu.Items.Count; i++)
+        {
+            var item = groupMenu.Items[i];
+            bool cell = palette && i <= Colors.Length;
+            item.AutoSize = false;
+            item.Margin = new(0, i == Colors.Length + 1 ? Dip(8) : 0, 0, 0); // sets the actions apart
+            item.Size = cell ? new(Dip(84), Dip(70)) : new(width, Dip(32));
+            flow.SetFlowBreak(item, !cell || i == Colors.Length);
+        }
     }
 
     void ShowGroupMenu()
     {
-        groupMenu.Show(Cursor.Position);
+        groupMenu.Show(menuAt);
         SetForegroundWindow(groupMenu.Handle); // without the foreground, no keys and no closing by clicking elsewhere
     }
 
@@ -714,13 +778,18 @@ class Switcher : Form
         Activate(Handle);
     }
 
+    static float ScaleAt(Point p)
+    {
+        GetDpiForMonitor(MonitorFromPoint(p, 2), 0, out uint dpi, out _);
+        return Math.Max(dpi, 96) / 96f;
+    }
+
     void Place()
     {
-        GetDpiForMonitor(MonitorFromPoint(screen.Location, 2), 0, out uint dpi, out _);
         Size area;
         var corner = Location;
         // Too many windows for the screen: shrink until everything fits.
-        for (scale = Math.Max(dpi, 96) / 96f; (area = Arrange(screen.Width * 9 / 10)).Height > screen.Height * 9 / 10 && scale > 0.2f;) scale *= 0.9f;
+        for (scale = ScaleAt(screen.Location); (area = Arrange(screen.Width * 9 / 10)).Height > screen.Height * 9 / 10 && scale > 0.2f;) scale *= 0.9f;
         Bounds = new(screen.X + (screen.Width - area.Width) / 2, screen.Y + (screen.Height - area.Height) / 2, area.Width, area.Height);
         // The list changes size while staying centered: the tiles must not jump with it.
         foreach (var t in tiles!) t.Shown += new SizeF(corner.X - Left, corner.Y - Top);
@@ -1076,7 +1145,8 @@ class Switcher : Form
         {
             Hold();
             Invalidate();
-            FillGroupMenu(tiles![clicked].Window.Root);
+            menuAt = Cursor.Position;
+            FillGroupMenu(tiles![clicked].Window.Root, false);
             BeginInvoke(ShowGroupMenu); // after Hold's mask key, which would close the menu
         }
     }

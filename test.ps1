@@ -177,7 +177,11 @@ $sections = [ordered]@{
         } finally { if (Test-Path $saved) { Remove-ItemProperty $saved $me -ErrorAction Ignore } }
     }
     actions = {
-        Set-Group $forms[1] 'B'; Set-Group $forms[0] 'B'
+        Set-Group $forms[1] 'B'
+        $forms[0].Left = 600; Open-GroupMenu $forms[0]; $m = [int[]]::new(4); [void][T.U]::GetWindowRect([T.U]::GetForegroundWindow(), $m)
+        $dx = ($m[0] + $m[2]) / 2 - $forms[0].Left - $forms[0].Width / 2; $dy = ($m[1] + $m[3]) / 2 - $forms[0].Top - $forms[0].Height / 2
+        Assert-True ([Math]::Abs($dx) -le 2 -and [Math]::Abs($dy) -le 2 -and $m[2] - $m[0] -gt 400) "palette centered on the window ($dx, $dy)"
+        Send-Key 0x27; Send-Key 0x0D; Wait-Ui 250 # Right, Enter: blue
         Open-GroupMenu $forms[0]; Send-Key 0x4D; Wait-Ui 500 # M
         Assert-True ($forms[0].WindowState -eq 'Minimized' -and $forms[1].WindowState -eq 'Minimized' -and $forms[2].WindowState -ne 'Minimized') 'group minimized'
         $forms[0].WindowState = 'Normal'; $forms[1].WindowState = 'Normal'; Wait-Ui 300

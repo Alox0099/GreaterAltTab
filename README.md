@@ -18,7 +18,7 @@ The installer is not signed, so Windows SmartScreen may show a warning.
 | Left, Right, Enter | Navigate and activate |
 | Del | Close the selected window |
 | Esc | Close the list without switching |
-| Ctrl+Alt+G | Pick the color (the group) of the active window |
+| Ctrl+Alt+G | Pick the color (the group) of the active window, in a palette shown over it: letter, arrows or mouse |
 | Click the tray icon | Open the list with the mouse |
 | Click a thumbnail | Activate the window |
 | Right-click a thumbnail | Pick its group, minimize or close the whole group |
