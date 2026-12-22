@@ -35,6 +35,7 @@ At startup, GreaterAltTab asks GitHub for the latest version number. It never do
 
 - To work from a window running as administrator, or to close one, GreaterAltTab must run as administrator too.
 - Nothing can be drawn over an exclusive fullscreen game: it minimizes to reveal the list.
+- A minimized window shows its last image, or its icon when Windows has no image of it.
 - Groups are forgotten when the application exits, except those set with **Always for this application**.
 
 ## Development

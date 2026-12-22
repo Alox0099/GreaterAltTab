@@ -690,8 +690,17 @@ class Switcher : Form
         {
             t.Icon = IconOf(t.Window.Target);
             IntPtr source = IsWindowVisible(t.Window.Root) ? t.Window.Root : t.Window.Target;
-            if (IsIconic(source) || DwmRegisterThumbnail(Handle, source, out t.Thumb) != 0) continue; // minimized: its icon is enough
-            if (DwmQueryThumbnailSourceSize(t.Thumb, out var size) == 0 && size.Width > 0 && size.Height > 0) t.Ratio = size;
+            if (DwmRegisterThumbnail(Handle, source, out t.Thumb) != 0) continue;
+            bool sized = DwmQueryThumbnailSourceSize(t.Thumb, out var size) == 0 && size.Width > 0 && size.Height > 0;
+            // Windows keeps the last image of a minimized window; when it has none, it gives a gray 200x108 drawing: the icon is better.
+            // shortcut: size only checked at 100% display scale, compare more sizes if the gray drawing appears at another scale.
+            if (IsIconic(source) && (!sized || size == new Size(200, 108)))
+            {
+                DwmUnregisterThumbnail(t.Thumb);
+                t.Thumb = IntPtr.Zero;
+                continue;
+            }
+            if (sized) t.Ratio = size;
             t.Source = source;
         }
         screen = (followActive ? Screen.FromHandle(foreground) : Screen.PrimaryScreen!).WorkingArea;

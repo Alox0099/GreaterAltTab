@@ -1,6 +1,6 @@
 # Real test: opens 4 windows and sends real Alt+Tabs, clicks and drags. Do not touch the keyboard or mouse meanwhile.
 # Build first: dotnet build -c Release. Quit the application if it is running.
-# -Only mouse,drag: only these sections (keyboard, typing, groups, rules, actions, shortcut, game, mouse, drag, close, screen, admin); all by default.
+# -Only mouse,drag: only these sections (keyboard, typing, groups, rules, actions, shortcut, game, minimized, mouse, drag, close, screen, admin); all by default.
 # -Capture <file.png>: saves a picture of the list during a drag.
 # -Exe <path>: tests another build, such as the installed one.
 # -Minimized: minimizes window 2 at the start of the keyboard section.
@@ -214,6 +214,20 @@ $sections = [ordered]@{
             Assert-Active '5' 'game, Esc'; Assert-True ($game.WindowState -ne 'Minimized') 'game back after Esc'
             Assert-Steps @(@(1, '4'), @(1, '5'), @(3, '2')) 'game' # 4 5 1 2 3, 5 4 1 2 3
         } finally { $game.Close() }
+    }
+    minimized = {
+        $forms[2].WindowState = 'Minimized'; Wait-Ui 500; Set-Active $forms[0]
+        Open-List; Click-Three 2 4; Send-Up 0xA4; Wait-Ui 400 # fails if the image of 3 is not in the list
+        Assert-Active '3' 'minimized, click'; Assert-True ($forms[2].WindowState -eq 'Normal') 'window restored'
+        $never = [Windows.Forms.Form]@{ Text = 'Qwxz'; WindowState = 'Minimized' } # never shown: Windows has no image of it
+        try {
+            $never.Show(); Wait-Ui 500; Set-Active $forms[0]
+            Open-List; foreach ($k in 'QWXZ'.ToCharArray()) { Send-Key ([byte]$k) }; Wait-Ui 500 # only its tile is left
+            $bmp = (Get-ListImage)[0]; Send-Escape; Send-Up 0xA4; Wait-Ui 200
+            $light = 0; $total = 0
+            for ($y = 0; $y -lt $bmp.Height; $y += 4) { for ($x = 0; $x -lt $bmp.Width; $x += 4) { $total++; if ($bmp.GetPixel($x, $y).GetBrightness() -gt 0.55) { $light++ } } }
+            Assert-True ($light -lt $total / 5) "icon instead of the gray drawing ($light light points of $total)"
+        } finally { $never.Close() }
     }
     mouse = {
         Set-Group $forms[1] 'B'; Set-Group $forms[0] 'B'
